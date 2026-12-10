@@ -191,7 +191,7 @@ specific robot really needs a temporary override.
 
 | Setting | Code default | Meaning |
 | --- | --- | --- |
-| `CONSCIOUS_ENABLE_SCENE_OBSERVER` | enabled on Linux | Keeps the latest camera scene available in the UI and face-learning tools. |
+| `CONSCIOUS_ENABLE_SCENE_OBSERVER` | enabled on Linux and in Live Voice mode | Shows the latest camera snapshot. |
 | Native scene observation | every 15 seconds | The native runtime's Python observer service captures the scene and sends its metadata to the agent as an internal event. |
 | `GO2_MOVE_LOG_INTERVAL_SECONDS` | `-1` | Suppresses repeated raw `Move(vx, vy, vyaw)` logs. |
 | `GO2_USE_SDK_SPECIAL_MOTIONS` | `1` | Uses Unitree SDK special motions when available. |

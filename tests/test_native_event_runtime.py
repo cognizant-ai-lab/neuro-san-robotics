@@ -1,9 +1,14 @@
 import unittest
 import os
 import tempfile
+from importlib import import_module
 from pathlib import Path
 from unittest.mock import MagicMock
 from unittest.mock import patch
+
+from neuro_san.internals.run_context.langchain.core.langchain_openai_function_tool import LangChainOpenAIFunctionTool
+from neuro_san.interfaces.coded_tool import CodedTool
+from pyhocon import ConfigFactory
 
 from coded_tools.unigo2 import agent_events
 from coded_tools.unigo2.robot_macros import RobotMacros
@@ -108,13 +113,44 @@ class NativeEventRuntimeTests(unittest.TestCase):
         self.assertIn("observer_service.start()", server_source)
         self.assertIn("observer_service.stop()", server_source)
         self.assertNotIn("scene_observer_agent", manifest_source)
-        self.assertNotIn('"periodic"', manifest_source)
+
+    def test_manifest_schedules_native_initiative_turns(self) -> None:
+        """Wake only the conscious agent every 15 seconds."""
+        manifest = ConfigFactory.parse_file(str(ROOT / "registries" / "manifest.hocon")).as_plain_ordered_dict()
+        initiative, = manifest.get("conscious_agent.hocon").get("periodic").get("interactions")
+        self.assertEqual(initiative.get("cron_schedule"), "*/15 * * * * *")
+        self.assertTrue(initiative.get("second_at_beginning"))
+        self.assertTrue(initiative.get("text").startswith("initiative: "))
+        self.assertEqual(initiative.get("metadata"), {"user_id": "system"})
+        self.assertIsNone(manifest.get("unigo2.hocon").get("periodic"))
 
     def test_native_event_turns_have_bounded_execution(self):
         source = (ROOT / "registries" / "conscious_agent.hocon").read_text()
 
         self.assertIn('"max_steps": 12', source)
         self.assertIn('"max_execution_seconds": 60', source)
+
+    def test_network_tool_schemas_are_accepted_by_the_native_runtime(self) -> None:
+        """Validate each tool before a bad schema can break every acknowledged event."""
+        network = ConfigFactory.parse_file(str(ROOT / "registries" / "conscious_agent.hocon"))
+        for spec in network.as_plain_ordered_dict().get("tools", []):
+            function = spec.get("function")
+            if function:
+                name = spec.get("name")
+                with self.subTest(tool=name):
+                    LangChainOpenAIFunctionTool.verify_function_json({**function, "name": name})
+
+    def test_robot_tools_use_package_paths_importable_by_the_native_process(self) -> None:
+        """The native process can load its tools without a shell PYTHONPATH export."""
+        for registry in ("conscious_agent.hocon", "unigo2.hocon"):
+            network = ConfigFactory.parse_file(str(ROOT / "registries" / registry))
+            for spec in network.as_plain_ordered_dict().get("tools", []):
+                path = spec.get("class")
+                if path:
+                    with self.subTest(registry=registry, path=path):
+                        module, class_name = path.rsplit(".", 1)
+                        self.assertTrue(module.startswith("coded_tools."))
+                        self.assertTrue(issubclass(getattr(import_module(module), class_name), CodedTool))
 
     def test_dispatch_agent_event_posts_a_minimal_event(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -132,6 +168,19 @@ class NativeEventRuntimeTests(unittest.TestCase):
         self.assertIn("/conscious_agent/streaming_chat", endpoint)
         self.assertEqual(payload["user_message"]["text"], "user: go home")
         self.assertEqual(payload["chat_filter"]["chat_filter_type"], "MINIMAL")
+
+    def test_camera_question_intent_reaches_the_native_event(self) -> None:
+        """Preserve the spoken words and tell the native agent to use its camera lookup."""
+        text = "But you do not see anything right now"
+        with (
+            patch.object(agent_events, "_post_json") as post,
+            patch.object(agent_events, "latest_navigation_awareness", return_value=""),
+        ):
+            self.assertTrue(agent_events.dispatch_agent_event(text, source="user", camera_question=True))
+
+        event_text = post.call_args.args[1].get("user_message").get("text")
+        self.assertEqual(event_text.splitlines()[0], f"user: {text}")
+        self.assertIn('Call scene_awareness with check "current_scene"', event_text)
 
     def test_navigation_awareness_is_added_to_later_minimal_user_turns(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -253,7 +302,7 @@ class NativeEventRuntimeTests(unittest.TestCase):
         source = (ROOT / "apps" / "conscious_assistant" / "interface_flask.py").read_text()
 
         self.assertIn('os.environ["CONSCIOUS_UI_EVENT_ENDPOINT"] = _ui_event_endpoint()', source)
-        self.assertIn('TLS_CERT = Path("/home/unitree/certs/cert.pem")', source)
+        self.assertIn("TLS_CERT = tls_certs.cert_path()", source)
         self.assertNotIn('CERT = "/home/unitree/certs/cert.pem"', source)
 
     def test_robot_actions_execute_in_the_native_agent_process(self):

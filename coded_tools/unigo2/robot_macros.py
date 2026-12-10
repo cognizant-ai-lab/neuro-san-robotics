@@ -16,6 +16,7 @@ import logging
 import asyncio
 from neuro_san.interfaces.coded_tool import CodedTool
 from coded_tools.unigo2.go2_macros import Go2Macros
+from coded_tools.unigo2.scene_awareness_tool import SceneAwarenessTool
 
 
 def _execute_single_action(go2: Go2Macros, action: str, args: Dict[str, Any]) -> str:
@@ -245,6 +246,9 @@ class RobotMacros(CodedTool):
     """
 
     async def async_invoke(self, args: Dict[str, Any], sly_data: Dict[str, Any]) -> Any:
+        """Validate and execute a robot action outside periodic conversation checks."""
+        if SceneAwarenessTool.is_scheduled_turn(sly_data):
+            return "Scheduled conversation checks cannot move the robot."
 
         action: str = args.get("action")
         if action is None or not isinstance(action, str):

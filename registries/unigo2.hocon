@@ -78,7 +78,7 @@ Use the most appropriate action based on user input.
                     "required": ["action"]
                 }
             },
-            "class": "robot_macros.RobotMacros"
+            "class": "coded_tools.unigo2.robot_macros.RobotMacros"
         }
     ]
 }

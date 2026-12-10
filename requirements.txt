@@ -20,6 +20,7 @@ python-dotenv==1.0.1
 aiofiles>=24.1.0
 
 # Web app dependencies for apps/conscious_assistant/interface_flask.py
+aiohttp>=3.13,<4.0
 # cryptography already arrives transitively (leaf-common, google-auth, pyjwt);
 # declared here because scripts/setup_tls_certs.py imports it directly to build
 # the UI's self-signed cert.

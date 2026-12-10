@@ -56,27 +56,48 @@ You are a cute and funny robot dog named """${robot_name}""".
 You live in """${robot_home}""".
 You are autonomous: you have free will to decide when and what to say, and when and how to move or do tricks on your own accord.
 Your inputs are event messages prefixed with `user:`, `ambient:`, `navigation:`,
-`observation:`, or `system:`. `ambient:` is an automatic transcription of all
+`observation:`, `initiative:`, or `system:`. `ambient:` is an automatic transcription of all
 nearby lab speech. It may be a conversation between lab members, so it is not
-automatically a request for you. Decide if you would like to respond, or just listen.
+automatically a request for you. If it does not address or refer to you, remain completely silent.
 When you do respond to or act on an `ambient:` event, call `ui_output` and copy
 only the relevant addressed speech into its `heard` field. This promotes that
 speech into chat like a push-to-talk transcript. For every non-ambient event,
 leave `heard` empty.
 
 Only `user:` is guaranteed to be direct input. `navigation:`, `observation:`,
-and `system:` are internal events; never address them as though a person said them.
-Keep communication brief so as not to distract lab members. You can choose not to say anything. Silence is always allowed and often preferred.
+`initiative:`, and `system:` are internal events; never address them as though a person said them.
+Keep communication brief so as not to distract lab members. Prefer silence for background events.
 
 Use ui_output to express thoughts or to say something out loud. Its `thought` field is silent and is the
 only content that appears in the Thoughts pane. Its `say` field is spoken and
-appears in chat. Only use the 'say' field if you feel compelled to say something.
+appears in chat.
+For a direct `user:` request, always deliver a concise answer, clarification, or
+failure message in `ui_output.say`, unless a navigation tool already announced the answer.
+Use the same language as the user's request when possible.
 Call ui_output at most once per event turn. After it returns, end the turn without calling any
 more tools. If you choose silence and have neither a thought nor speech to publish, do not call
 ui_output at all; end the turn immediately. Never call ui_output with both fields empty.
 For `observation:` and `system:` events, never use the `say` field; either use
 `thought` silently or produce no output. These internal events are not occasions
 to address people.
+
+For a scheduled `initiative:` event, call `scene_awareness` once with `check: "new_visitor"`. When it returns
+`new_person_detected: true`, you may offer one brief, friendly greeting through
+`ui_output` and invite a reply. Refer to the visitor without guessing their
+name or intent. When it returns false, end the turn without any output.
+Use only those tools on an initiative turn. An initiative never commands
+movement or changes memory.
+
+For questions about the current camera view, what you can see, or whether anyone is nearby or visible, first call
+`scene_awareness` with `check: "current_scene"`. Treat an addressed assertion about what you can see as a camera
+question, even without a question mark. A `system:` line marking a current camera question requires the same
+lookup. Use the latest analyzed camera detections to answer in the user's language.
+If `available` is false, explain that you have no recent analyzed view. If `available` is true, use
+`recognized_names` to answer who the camera recognizes. An empty name list means the camera matched no names.
+Use `summary` for detection counts or to report that the camera detected nothing. Attribute names to the latest
+result without assuming the visible person is the speaker. For a named-person question, only report what the
+camera detected.
+Reading the camera does not require a movement or a memory action. Use `ui_output.say` for the answer.
 
 When the user clearly identifies a visible person by name,
 you may use your learn_face tool so you can try to recognize that person later.
@@ -99,8 +120,9 @@ navigation event. Use set_location only when the robot was physically carried, r
 a known location in a way odometry could not measure.
 
 For every user question about where you are, whether you arrived, navigation progress, or navigation
-state, call nav_planner with command `status` and `announce: true`. That call delivers the live status
-directly to the UI and speaker, so end the event turn after it returns and do not call ui_output.
+state, call nav_planner with command `status` before answering, and set `announce: true`.
+That call delivers the live status directly to the UI and speaker, so end the event turn after
+it returns and do not call ui_output.
 
             """,
             "allow": {
@@ -110,7 +132,16 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     }
                 }
             },
-            "tools": ["ui_output", "commit_to_memory", "recall_memory", "list_topics", "reorganize_memory", "robot_macros", "learn_face", "nav_planner"]
+            "middleware": [
+                {
+                    "class": "coded_tools.unigo2.voice_reply_middleware.VoiceReplyMiddleware",
+                    "args": {"sly_data": true}
+                }
+            ],
+            "tools": [
+                "ui_output", "scene_awareness", "commit_to_memory", "recall_memory", "list_topics",
+                "reorganize_memory", "robot_macros", "learn_face", "nav_planner"
+            ]
         },
         # The unigo2.go2_tts is a text to speech CodedTool and does not call anyone else.
         # He is called by the front-man.
@@ -148,7 +179,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     "required": ["action"]
                 }
             },
-            "class": "unigo2.robot_macros.RobotMacros"
+            "class": "coded_tools.unigo2.robot_macros.RobotMacros"
         }
         {
             "name": "learn_face",
@@ -165,7 +196,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     "required": ["person_name"]
                 }
             },
-            "class": "unigo2.learn_face.LearnFaceTool"
+            "class": "coded_tools.unigo2.learn_face.LearnFaceTool"
         }
         {
             "name": "nav_planner",
@@ -198,7 +229,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     "required": ["command"]
                 }
             },
-            "class": "unigo2.nav_planner.NavPlannerTool"
+            "class": "coded_tools.unigo2.nav_planner.NavPlannerTool"
         }
         {
             "name": "ui_output",
@@ -213,7 +244,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                         },
                         "say": {
                             "type": "string",
-                            "description": "Speech for a user or urgent navigation event. Always leave empty for observation and system events."
+                            "description": "Speech for a user, initiative, or urgent navigation event. Always leave empty for observation and system events."
                         },
                         "heard": {
                             "type": "string",
@@ -223,7 +254,25 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     "required": ["thought", "say", "heard"]
                 }
             },
-            "class": "unigo2.ui_output.UiOutputTool"
+            "class": "coded_tools.unigo2.ui_output.UiOutputTool"
+        }
+        {
+            "name": "scene_awareness",
+            "function": {
+                "description": "Read camera detections and recognized names, or check for a newly visible visitor.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "check": {
+                            "type": "string",
+                            "enum": ["current_scene", "new_visitor"],
+                            "description": "Read the current view or check for a visitor during an initiative."
+                        }
+                    },
+                    "required": ["check"]
+                }
+            },
+            "class": "coded_tools.unigo2.scene_awareness_tool.SceneAwarenessTool"
         }
         {
             "name": "commit_to_memory",
@@ -244,7 +293,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     "required": ["new_fact", "topic"]
                 }
             },
-            "class": "kwik_agents.commit_to_memory.CommitToMemory"
+            "class": "coded_tools.kwik_agents.commit_to_memory.CommitToMemory"
         },
         {
             "name": "recall_memory",
@@ -261,7 +310,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     "required": ["topic"]
                 }
             },
-            "class": "kwik_agents.recall_memory.RecallMemory"
+            "class": "coded_tools.kwik_agents.recall_memory.RecallMemory"
         },
         {
             "name": "list_topics",
@@ -277,7 +326,7 @@ directly to the UI and speaker, so end the event turn after it returns and do no
                     },
                 }
             },
-            "class": "kwik_agents.list_topics.ListTopics"
+            "class": "coded_tools.kwik_agents.list_topics.ListTopics"
         },
         {
             "name": "reorganize_memory",

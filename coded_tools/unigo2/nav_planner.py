@@ -27,6 +27,10 @@ from typing import Any, Dict
 
 from neuro_san.interfaces.coded_tool import CodedTool
 
+from coded_tools.unigo2.agent_events import VOICE_REPLY_PUBLISHED
+from coded_tools.unigo2.agent_events import VOICE_REQUEST_ID
+from coded_tools.unigo2.scene_awareness_tool import SceneAwarenessTool
+
 logger = logging.getLogger(__name__)
 
 
@@ -53,11 +57,14 @@ class NavPlannerTool(CodedTool):
             args: Must contain 'command'. Optional: 'target' (destination, location,
                   or direction), 'distance' (meters or degrees depending on command),
                   and 'heading_degrees' for set_location.
-            sly_data: Neuro SAN inter-agent context (unused by this tool).
+            sly_data: Neuro SAN context with an optional voice request ID for status announcements.
 
         Returns:
             Human-readable status string for the conscious agent.
         """
+        if SceneAwarenessTool.is_scheduled_turn(sly_data):
+            return "Scheduled conversation checks cannot use navigation."
+
         from coded_tools.unigo2.agent_events import route_navigation_status
         from coded_tools.unigo2.nav_core import NavCore, NavState
 
@@ -147,13 +154,18 @@ class NavPlannerTool(CodedTool):
             if bool(args.get("announce", True)):
                 from coded_tools.unigo2.agent_events import publish_ui_output
 
+                request_id = sly_data.get(VOICE_REQUEST_ID)
+                reply = {"request_id": request_id} if isinstance(request_id, str) and request_id else {}
                 delivered = await asyncio.to_thread(
                     publish_ui_output,
                     thought=status,
                     say=status,
                     source="navigation",
+                    **reply,
                 )
                 if delivered:
+                    if request_id:
+                        sly_data.update({VOICE_REPLY_PUBLISHED: True})
                     return (
                         f"Navigation status delivered directly to the user: {status} "
                         "End this event turn now without calling ui_output."

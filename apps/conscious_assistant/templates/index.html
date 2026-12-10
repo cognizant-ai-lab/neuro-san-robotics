@@ -57,7 +57,7 @@
                 </div>
                 <div id="observation-history" class="observation-history">
                     <div id="observation-placeholder" class="observation-placeholder">
-                        The latest camera capture will appear here.
+                        Waiting for the first camera frame…
                     </div>
                 </div>
             </div>
@@ -68,11 +68,16 @@
     </div>
 
     <div class="floating-controls">
+        {% if live_voice_enabled %}
+        <span id="live-voice-status" class="live-voice-status" role="status" hidden></span>
+        {% endif %}
         <button type="button" id="toggle-chat" class="floating-toggle-btn" aria-label="Toggle conversation">
             <span id="toggle-chat-text">Show Chat</span>
         </button>
-        <button type="button" id="ambient-listen-button" class="ambient-listen-btn" aria-label="Start ambient listening" aria-pressed="false">
-            <span id="ambient-listen-text">Ambient Off</span>
+        <button type="button" id="ambient-listen-button" class="ambient-listen-btn"
+                aria-label="{{ 'Start Live Voice' if live_voice_enabled else 'Start ambient listening' }}"
+                aria-pressed="false">
+            <span id="ambient-listen-text">{{ 'Live Off' if live_voice_enabled else 'Ambient Off' }}</span>
         </button>
         <button type="button" id="floating-mic-button" class="floating-mic-btn" aria-label="Voice input">
             <span class="mic-icon">🎤</span>
@@ -82,6 +87,9 @@
         <small>&copy; {{ year }} {{ robot_name }} The Conscious Dog. Powered by <a class="credit-link" href="https://github.com/cognizant-ai-lab/neuro-san-studio" target="_blank" rel="noopener noreferrer">Neuro-San</a> from Cognizant AI Lab (CAIL)</small>
     </footer>
 
+    {% if live_voice_enabled %}
+    <script src="{{ url_for('static', filename='live_voice.js') }}"></script>
+    {% endif %}
     <script>
         // var socket = io.connect('http://' + document.domain + ':' + location.port + '/chat');
         const socket = io("/chat", {
@@ -92,6 +100,7 @@
         // Injected once by the Flask context processor; tojson keeps the value a
         // safe JS string literal even if the name contains a quote.
         const ROBOT_NAME = {{ robot_name | tojson }};
+        const LIVE_VOICE_ENABLED = {{ live_voice_enabled | default(false) | tojson }};
         const MAX_CHAT_HISTORY = 120;
         const MAX_THOUGHT_HISTORY = 120;
         var thoughtsInitialized = false;
@@ -116,6 +125,7 @@
         var ambientStream = null;
         var ambientListening = false;
         var ambientConnecting = false;
+        var ambientConnectionId = 0;
         var ambientReconnectTimer = null;
         var ambientPartialTranscripts = new Map();
 
@@ -130,6 +140,11 @@
             }
         };
 
+        const liveVoice = LIVE_VOICE_ENABLED ? new LiveVoice({
+            socket,
+            audioConstraints,
+        }) : null;
+
         // Pre-warm the audio stream so recording starts instantly
         async function preWarmAudioStream() {
             if (preWarmedStream) {
@@ -138,7 +153,8 @@
             
             try {
                 console.log('Pre-warming audio stream...');
-                preWarmedStream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+                const stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+                preWarmedStream = stream;
                 micPermissionGranted = true;
                 console.log('Audio stream pre-warmed and ready');
                 return preWarmedStream;
@@ -453,6 +469,7 @@
         }
 
         function teardownAmbientTransport() {
+            ambientConnectionId += 1;
             if (ambientDataChannel) {
                 ambientDataChannel.onclose = null;
                 ambientDataChannel.close();
@@ -483,9 +500,12 @@
                 if (!ambientListening) {
                     return;
                 }
+                const connection = connectAmbientListening();
+                const connectionId = ambientConnectionId;
                 try {
-                    await connectAmbientListening();
+                    await connection;
                 } catch (err) {
+                    if (connectionId !== ambientConnectionId) return;
                     console.error('Ambient reconnection failed:', err);
                     scheduleAmbientReconnect();
                 }
@@ -496,12 +516,14 @@
             ambientConnecting = true;
             updateAmbientListeningControl();
             teardownAmbientTransport();
+            const connectionId = ambientConnectionId;
 
-            ambientStream = await navigator.mediaDevices.getUserMedia(audioConstraints);
-            if (!ambientListening) {
-                teardownAmbientTransport();
+            const stream = await navigator.mediaDevices.getUserMedia(audioConstraints);
+            if (connectionId !== ambientConnectionId) {
+                stream.getTracks().forEach(track => track.stop());
                 return;
             }
+            ambientStream = stream;
 
             // The mic stays live while the robot talks -- that is what makes
             // barge-in possible at all. The server drops transcripts that turn
@@ -509,7 +531,8 @@
             ambientStream.getAudioTracks().forEach(function(track) {
                 track.enabled = true;
             });
-            ambientPeerConnection = new RTCPeerConnection();
+            const peer = new RTCPeerConnection();
+            ambientPeerConnection = peer;
             ambientStream.getTracks().forEach(function(track) {
                 ambientPeerConnection.addTrack(track, ambientStream);
             });
@@ -539,11 +562,12 @@
                 }
             };
 
-            var offer = await ambientPeerConnection.createOffer();
-            await ambientPeerConnection.setLocalDescription(offer);
+            var offer = await peer.createOffer();
+            await peer.setLocalDescription(offer);
 
             var response = null;
             for (var attempt = 0; attempt < 2; attempt += 1) {
+                if (connectionId !== ambientConnectionId) return;
                 var tokenResponse = await fetch('/api/realtime/transcription-token', {
                     method: 'POST'
                 });
@@ -556,6 +580,7 @@
                     throw new Error('Token creation returned no ephemeral key');
                 }
 
+                if (connectionId !== ambientConnectionId) return;
                 response = await fetch('https://api.openai.com/v1/realtime/calls', {
                     method: 'POST',
                     headers: {
@@ -578,19 +603,24 @@
                 );
             }
             var answerSdp = await response.text();
-            await ambientPeerConnection.setRemoteDescription({type: 'answer', sdp: answerSdp});
+            if (connectionId === ambientConnectionId) {
+                await peer.setRemoteDescription({type: 'answer', sdp: answerSdp});
+            }
         }
 
         async function startAmbientListening(options) {
             var silent = !!(options && options.silent);
-            if (ambientListening || isRecording || isTranscribing) {
+            if (ambientListening || liveVoice || isRecording || isTranscribing) {
                 return;
             }
             ambientListening = true;
             updateAmbientListeningControl();
+            const connection = connectAmbientListening();
+            const connectionId = ambientConnectionId;
             try {
-                await connectAmbientListening();
+                await connection;
             } catch (err) {
+                if (connectionId !== ambientConnectionId) return;
                 console.error('Failed to start ambient listening:', err);
                 stopAmbientListening();
                 if (silent) {
@@ -620,8 +650,11 @@
         var spacebarStartTime = 0;
         
         document.addEventListener('keydown', function(e) {
-            // Only activate if spacebar is pressed and textarea is NOT focused
-            if (e.code === 'Space' && document.activeElement.id !== 'user-input' && !spacebarPressed) {
+            // Leave Space alone on other buttons, links, and form controls.
+            const focus = document.activeElement;
+            const hasOwnSpaceAction = focus.id !== 'floating-mic-button' &&
+                focus.matches('button, a, input, select, textarea, [contenteditable]');
+            if (e.code === 'Space' && !hasOwnSpaceAction && !spacebarPressed) {
                 e.preventDefault();
                 spacebarPressed = true;
                 spacebarStartTime = Date.now();
@@ -631,18 +664,7 @@
                     return;
                 }
                 
-                if (!isRecording && !isTranscribing) {
-                    // Use async function to handle permission check
-                    (async function() {
-                        const hasPermission = await ensureMicPermission();
-                        if (!hasPermission) {
-                            spacebarPressed = false;
-                            return;
-                        }
-                        
-                        await startWhisperRecording();
-                    })();
-                }
+                beginMicPress();
             }
         });
 
@@ -836,16 +858,15 @@
             );
         });
 
+        let observationSequence = 0;
+        let displayedObservationSequence = 0;
         socket.on('update_observation', function(data) {
             var history = document.getElementById('observation-history');
             var placeholder = document.getElementById('observation-placeholder');
-            if (!history || !data.image_url) {
+            if (!history || !data || !data.image_url) {
                 return;
             }
-
-            if (placeholder) {
-                placeholder.classList.add('hidden');
-            }
+            const sequence = ++observationSequence;
 
             var entry = document.createElement('article');
             entry.className = 'observation-entry';
@@ -867,7 +888,6 @@
             var image = document.createElement('img');
             image.className = 'observation-entry-image';
             image.alt = 'Camera observation from ' + ROBOT_NAME;
-            image.src = data.image_url;
 
             var caption = document.createElement('div');
             caption.className = 'observation-entry-caption';
@@ -881,7 +901,18 @@
             entry.appendChild(meta);
             entry.appendChild(image);
             entry.appendChild(caption);
-            history.replaceChildren(entry);
+            image.addEventListener('load', function() {
+                if (sequence > displayedObservationSequence) {
+                    displayedObservationSequence = sequence;
+                    history.replaceChildren(entry);
+                }
+            });
+            image.addEventListener('error', function() {
+                if (placeholder && !displayedObservationSequence && sequence === observationSequence) {
+                    placeholder.textContent = 'Could not display the camera frame. Waiting for the next frame…';
+                }
+            });
+            image.src = data.image_url;
         });
 
         socket.on('update_speech', function(data) {
@@ -892,6 +923,27 @@
                 '.speech-msg, .user-msg',
                 MAX_CHAT_HISTORY,
             );
+        });
+
+        socket.on('live_speech', function({id, data} = {}) {
+            if (!liveVoice || typeof id !== 'string' || !id || typeof data !== 'string' || !data.trim()) {
+                return;
+            }
+            const history = document.getElementById('chat-history');
+            const entryId = 'live-speech-' + id;
+            let entry = document.getElementById(entryId);
+            if (!entry) {
+                clearEmptyState(history);
+                chatHistoryInitialized = true;
+                entry = document.createElement('div');
+                entry.id = entryId;
+                entry.className = 'speech-msg live-speech-msg';
+                entry.dir = 'auto';
+                history.appendChild(entry);
+                pruneEntries(history, '.speech-msg, .user-msg', MAX_CHAT_HISTORY);
+            }
+            entry.textContent = data;
+            history.scrollTop = history.scrollHeight;
         });
 
         // Track current streaming speech message for progressive text display
@@ -985,24 +1037,30 @@
             toggleChatText.innerText = mainContainer.classList.contains('hidden') ? 'Show Chat' : 'Hide Chat';
         });
 
-        document.getElementById('ambient-listen-button').addEventListener('click', function() {
-            if (ambientListening) {
-                stopAmbientListening();
-            } else {
-                startAmbientListening();
-            }
-        });
+        if (!liveVoice) {
+            document.getElementById('ambient-listen-button').addEventListener('click', function() {
+                if (ambientListening) {
+                    stopAmbientListening();
+                } else {
+                    startAmbientListening();
+                }
+            });
+        }
 
         // startWhisperRecording()/stopWhisperRecording() own the .recording
         // class. These handlers must not touch it: in ambient mode the press
         // only interrupts and no recording begins, so a class added here would
         // never be cleared.
         async function beginMicPress() {
+            if (liveVoice) {
+                liveVoice.pressMicrophone();
+                return;
+            }
             if (isRecording || isTranscribing) {
                 return;
             }
             if (ambientListening) {
-                // Ambient capture already holds the mic. Go straight through so
+                // Continuous capture already holds the mic. Go straight through so
                 // the press still interrupts, but skip ensureMicPermission() --
                 // it would open a second capture stream nothing ever reads.
                 await startWhisperRecording();
@@ -1019,29 +1077,32 @@
             }
         }
 
-        document.getElementById('floating-mic-button').addEventListener('mousedown', function(e) {
-            e.preventDefault();
-            beginMicPress();
-        });
+        const microphoneButton = document.getElementById('floating-mic-button');
+        if (liveVoice) {
+            microphoneButton.addEventListener('click', beginMicPress);
+        } else {
+            microphoneButton.addEventListener('mousedown', function(e) {
+                e.preventDefault();
+                beginMicPress();
+            });
 
-        document.getElementById('floating-mic-button').addEventListener('mouseup', function(e) {
-            e.preventDefault();
-            endMicPress();
-        });
+            microphoneButton.addEventListener('mouseup', function(e) {
+                e.preventDefault();
+                endMicPress();
+            });
 
-        document.getElementById('floating-mic-button').addEventListener('mouseleave', function() {
-            endMicPress();
-        });
+            microphoneButton.addEventListener('mouseleave', endMicPress);
 
-        document.getElementById('floating-mic-button').addEventListener('touchstart', function(e) {
-            e.preventDefault();
-            beginMicPress();
-        }, {passive: false});
+            microphoneButton.addEventListener('touchstart', function(e) {
+                e.preventDefault();
+                beginMicPress();
+            }, {passive: false});
 
-        document.getElementById('floating-mic-button').addEventListener('touchend', function(e) {
-            e.preventDefault();
-            endMicPress();
-        });
+            microphoneButton.addEventListener('touchend', function(e) {
+                e.preventDefault();
+                endMicPress();
+            });
+        }
 
         // Ambient listening is the default conversational mode: the robot is
         // always listening and can be talked over mid-sentence. Autostart is
@@ -1050,7 +1111,7 @@
         var AMBIENT_AUTOSTART = true;
 
         window.addEventListener('load', function() {
-            if (!AMBIENT_AUTOSTART || ambientListening) {
+            if (!AMBIENT_AUTOSTART || liveVoice || ambientListening) {
                 return;
             }
             startAmbientListening({silent: true});

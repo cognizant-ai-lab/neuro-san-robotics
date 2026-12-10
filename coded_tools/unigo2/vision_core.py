@@ -16,6 +16,7 @@ Performance optimizations:
 """
 
 import importlib
+import logging
 import os
 import platform
 import time
@@ -29,6 +30,7 @@ import json
 
 
 CameraSource = Union[int, str]
+logger = logging.getLogger(__name__)
 _UNITREE_CHANNEL_STATE: Dict[str, Any] = {
     "initialized": False,
     "ifname": None,
@@ -116,7 +118,14 @@ def _camera_backend_label(backend: Optional[int]) -> str:
         return "GStreamer"
     if backend == getattr(cv2, "CAP_V4L2", None):
         return "V4L2"
+    if backend == getattr(cv2, "CAP_AVFOUNDATION", None):
+        return "AVFoundation"
     return f"backend {backend}"
+
+
+def _opencv_camera_index_backend() -> Optional[int]:
+    """Use the host webcam backend for numeric camera indices on macOS."""
+    return getattr(cv2, "CAP_AVFOUNDATION", None) if platform.system() == "Darwin" else None
 
 
 def _load_unitree_video_sdk():
@@ -350,19 +359,38 @@ def detect_camera_snapshot(
     if last_frame is None:
         return None
 
+    return detect_frame_snapshot(
+        last_frame,
+        vision,
+        enable_face_recognition=enable_face_recognition,
+        process_size=process_size,
+    )
+
+
+def detect_frame_snapshot(
+    frame: np.ndarray,
+    vision: "VisionCore",
+    *,
+    enable_face_recognition: bool = False,
+    process_size: Tuple[int, int] = (320, 240),
+) -> Dict[str, Any]:
+    """Analyze a captured frame and annotate it at the original resolution."""
     process_width = max(1, int(process_size[0]))
     process_height = max(1, int(process_size[1]))
-    process_frame = cv2.resize(last_frame, (process_width, process_height))
-    orig_h, orig_w = last_frame.shape[:2]
+    process_frame = cv2.resize(frame, (process_width, process_height))
+    orig_h, orig_w = frame.shape[:2]
     proc_h, proc_w = process_frame.shape[:2]
     scale_x = orig_w / proc_w
     scale_y = orig_h / proc_h
 
+    logger.debug("Starting object detection for camera frame")
+    started_at = time.perf_counter()
     results = vision.detect_all(
         process_frame,
         detect_faces=False,
         verbose=False,
     )
+    logger.debug("Camera frame object detection finished in %.2f seconds", time.perf_counter() - started_at)
 
     for obj in results['objects']:
         obj['bbox'] = [
@@ -382,13 +410,16 @@ def detect_camera_snapshot(
         ]
 
     if enable_face_recognition:
-        results['faces'] = vision.recognize_faces(last_frame)
+        logger.debug("Starting face recognition for camera frame")
+        started_at = time.perf_counter()
+        results['faces'] = vision.recognize_faces(frame)
+        logger.debug("Camera frame face recognition finished in %.2f seconds", time.perf_counter() - started_at)
         results['summary'] = vision._generate_summary(results)
 
     return {
-        "frame": last_frame,
+        "frame": frame,
         "results": results,
-        "annotated": _annotate_frame_with_summary(last_frame, results, vision),
+        "annotated": _annotate_frame_with_summary(frame, results, vision),
     }
 
 
@@ -570,7 +601,7 @@ def _normalize_camera_source(camera_source: Optional[CameraSource]) -> Optional[
         return {
             "kind": "opencv",
             "source": camera_source,
-            "backend": None,
+            "backend": _opencv_camera_index_backend(),
             "description": f"camera index {camera_source}",
         }
 
@@ -579,13 +610,7 @@ def _normalize_camera_source(camera_source: Optional[CameraSource]) -> Optional[
         return None
 
     if raw_source.lstrip("+-").isdigit():
-        index = int(raw_source)
-        return {
-            "kind": "opencv",
-            "source": index,
-            "backend": None,
-            "description": f"camera index {index}",
-        }
+        return _normalize_camera_source(int(raw_source))
 
     lowered = raw_source.lower()
     if lowered in {"unitree", "go2"} or lowered.startswith(("unitree:", "go2:")):
@@ -732,8 +757,9 @@ def get_camera_candidates(
             device_path,
         )
 
+    index_backend = _opencv_camera_index_backend()
     for camera_index in range(max(0, max_indices)):
-        add_candidate(camera_index, None, f"camera index {camera_index}")
+        add_candidate(camera_index, index_backend, f"camera index {camera_index}")
 
     return candidates
 

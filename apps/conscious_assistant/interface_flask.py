@@ -1,6 +1,7 @@
 import atexit
 
 import difflib
+import hmac
 import logging
 import os
 import queue
@@ -14,6 +15,8 @@ import time
 
 from datetime import datetime
 from pathlib import Path
+
+from aiohttp import ClientError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -35,10 +38,12 @@ from flask import send_file
 from flask_socketio import SocketIO
 
 from apps.conscious_assistant.agent_runtime import AgentRuntime
+from apps.conscious_assistant.live_voice_bridge import LiveVoiceBridge
 from scripts import setup_tls_certs as tls_certs
 from apps.conscious_assistant.realtime_transcription import create_realtime_client_secret
 from apps.conscious_assistant.robot_identity import robot_name
 from apps.conscious_assistant.scene_observer import SceneObserver
+from coded_tools.unigo2.agent_events import VOICE_REQUEST_ID
 from coded_tools.unigo2.agent_events import dispatch_agent_event
 from coded_tools.unigo2.agent_events import queue_agent_event
 from coded_tools.unigo2.agent_events import set_dispatch_failure_hook
@@ -113,11 +118,52 @@ def inject_template_identity() -> dict:
     The lab branding stays hardcoded in the template: every robot lives in a
     Cognizant AI Lab, so only the robot's own name varies between units.
     """
-    return {"robot_name": robot_name(), "year": datetime.now().year}
+    return {"robot_name": robot_name(), "year": datetime.now().year, "live_voice_enabled": LIVE_VOICE_ENABLED}
 
 
 socketio = SocketIO(app, async_mode='threading', cors_allowed_origins="*")
 shutdown_event = threading.Event()
+LIVE_VOICE_ENABLED = os.environ.get("CONSCIOUS_LIVE_VOICE", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _emit_live_user_input(text: str) -> None:
+    """Show addressed Live speech alongside the existing text and speech history."""
+    socketio.emit("update_user_input", {"data": text}, namespace="/chat")
+
+
+def _emit_live_heard(text: str) -> None:
+    """Send the microphone transcript to the existing Thoughts feed."""
+    socketio.emit("ambient_transcript", {"data": text}, namespace="/chat")
+
+
+def _emit_live_speech(speech_id: str, text: str) -> None:
+    """Stream what Live actually said into one chat bubble."""
+    socketio.emit("live_speech", {"id": speech_id, "data": text}, namespace="/chat")
+
+
+def _emit_live_status(text: str) -> None:
+    """Show backend handoff status in Thoughts."""
+    socketio.emit("update_thoughts", {"data": text}, namespace="/chat")
+
+
+def _emit_live_closed(owner: str, session_id: str) -> None:
+    """Tell the owning browser to release its microphone when the sideband closes."""
+    socketio.emit("live_voice_closed", {"session_id": session_id}, namespace="/chat", to=owner)
+
+
+live_voice = (
+    LiveVoiceBridge(
+        os.environ.get("OPENAI_API_KEY", "").strip(),
+        os.environ.get("CONSCIOUS_LIVE_MODEL", "gpt-live-1.1"),
+        robot_name(),
+        _emit_live_user_input,
+        _emit_live_closed,
+        on_heard=_emit_live_heard,
+        on_speech=_emit_live_speech,
+        on_status=_emit_live_status,
+    )
+    if LIVE_VOICE_ENABLED else None
+)
 
 # Speech queue for TTS - allows non-blocking speech processing
 speech_queue = queue.Queue()
@@ -180,6 +226,7 @@ SUPERSEDED_SPEECH_GRACE_SECONDS = float(
 UNINTERRUPTIBLE_SPEECH_SOURCES = frozenset({"navigation"})
 
 latest_observation = None
+_camera_session_started_ns = time.time_ns()
 scene_image_path = SceneObserver(enabled=False).latest_image_path()
 os.environ.setdefault("VISION_LATEST_IMAGE_PATH", str(scene_image_path))
 os.environ.setdefault("VISION_LATEST_IMAGE_MAX_AGE_SECONDS", "0")
@@ -285,8 +332,11 @@ def health():
 def receive_agent_output():
     """Receive explicit event-agent output from the local Neuro SAN process."""
     expected_token = os.environ.get("CONSCIOUS_UI_EVENT_TOKEN", "")
-    if expected_token and request.headers.get("X-Conscious-Bridge-Token") != expected_token:
+    supplied_token = request.headers.get("X-Conscious-Bridge-Token", "")
+    if expected_token and not hmac.compare_digest(supplied_token.encode(), expected_token.encode()):
         return jsonify({"error": "unauthorized"}), 403
+    if live_voice is not None and request.remote_addr not in {"127.0.0.1", "::1"}:
+        return jsonify({"error": "expected local agent callback"}), 403
 
     payload = request.get_json(silent=True) or {}
     if not isinstance(payload, dict):
@@ -296,31 +346,29 @@ def receive_agent_output():
     say = payload.get("say", "")
     heard = payload.get("heard", "")
     source = str(payload.get("source", ""))
+    request_id = payload.get(VOICE_REQUEST_ID, "")
     observation = payload.get("observation")
     if (
         not isinstance(thought, str)
         or not isinstance(say, str)
         or not isinstance(heard, str)
+        or not isinstance(request_id, str)
     ):
-        return jsonify({"error": "thought, say, and heard must be strings"}), 400
+        return jsonify({"error": "thought, say, heard, and request ID must be strings"}), 400
 
     if heard.strip():
+        if live_voice is not None and live_voice.is_active() and not request_id:
+            # Live transcripts already emit Heard, while agent-promoted ambient
+            # fragments may also have been submitted outside the Live session.
+            _emit_live_heard(heard.strip())
         socketio.emit("update_user_input", {"data": heard.strip()}, namespace="/chat")
     if thought.strip():
-        socketio.emit("update_thoughts", {"data": thought.strip()}, namespace="/chat")
+        published_thought = thought.strip()
+        socketio.emit("update_thoughts", {"data": published_thought}, namespace="/chat")
+        if live_voice is not None:
+            live_voice.share_thought(published_thought, request_id)
     if say.strip():
-        # Thoughts stay in the UI log for context, but speech from a turn the
-        # user already talked over must not reach the speaker.
-        with _speech_state_lock:
-            superseded = (
-                source not in UNINTERRUPTIBLE_SPEECH_SOURCES
-                and _last_barge_in_at > 0.0
-                and time.monotonic() - _last_barge_in_at <= SUPERSEDED_SPEECH_GRACE_SECONDS
-            )
-        if superseded:
-            logging.info("Discarding speech from a superseded turn: %s", say.strip()[:60])
-        else:
-            enqueue_speech(say.strip(), emit_to_ui=True)
+        route_agent_speech(say.strip(), source=source, request_id=request_id)
     if isinstance(observation, dict):
         global latest_observation  # pylint: disable=global-statement
         latest_observation = observation
@@ -329,9 +377,48 @@ def receive_agent_output():
     return jsonify({"ok": True})
 
 
-def emit_observation_update(observation=None, sid=None):
+def route_agent_speech(text: str, *, source: str, request_id: str) -> None:
+    """Use the Live speaker if connected and the legacy worker for other speech."""
+    if live_voice is not None:
+        route = live_voice.publish(text, request_id, initiative=source == "initiative")
+        if route != "fallback":
+            return
+    if not text or request_id:
+        return
+    with _speech_state_lock:
+        superseded = (
+            source not in UNINTERRUPTIBLE_SPEECH_SOURCES
+            and _last_barge_in_at > 0.0
+            and time.monotonic() - _last_barge_in_at <= SUPERSEDED_SPEECH_GRACE_SECONDS
+        )
+        busy = source == "initiative" and (_speech_active or not speech_queue.empty())
+    if not (superseded or busy):
+        enqueue_speech(text, emit_to_ui=True)
+
+
+def _startup_camera_preview() -> dict[str, object] | None:
+    """Recover a fresh JPEG captured before the native process could reach Flask."""
+    try:
+        modified_ns = scene_image_path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+    except OSError:
+        logging.exception("Could not read the retained startup camera preview")
+        return None
+    if modified_ns < _camera_session_started_ns:
+        return None
+    return {
+        "image_url": f"/api/observation/latest.jpg?t={modified_ns // 1_000_000}",
+        "summary": "Camera preview",
+        "preview_only": True,
+    }
+
+
+def emit_observation_update(observation: dict[str, object] | None = None, sid: str | None = None) -> None:
     """Send the latest observation image and caption data to clients."""
     payload = observation or latest_observation
+    if not payload and sid is not None:
+        payload = _startup_camera_preview()
     if not payload:
         return
 
@@ -723,6 +810,13 @@ def on_connect():
     )
 
 
+@socketio.on("disconnect", namespace="/chat")
+def on_disconnect(*_args: object) -> None:
+    """Release Live ownership when the controlling browser leaves."""
+    if live_voice is not None:
+        live_voice.disconnect(request.sid)
+
+
 @app.route("/")
 def index():
     """Return the html."""
@@ -856,6 +950,44 @@ def realtime_transcription_token():
     }
 
 
+@app.route("/api/live/session", methods=["POST", "DELETE"])
+def live_voice_session():
+    """Negotiate or release a same-origin browser's opted-in Live session."""
+    if live_voice is None:
+        return jsonify({"error": "Live voice is disabled"}), 404
+    if request.headers.get("Origin") != request.host_url.rstrip("/"):
+        return jsonify({"error": "Unexpected request origin"}), 403
+    if request.content_length is None or request.content_length > 64 * 1024:
+        return jsonify({"error": "Expected a JSON request of at most 64 KiB"}), 413
+    payload = request.get_json(silent=True)
+    owner = payload.get("socket_id") if isinstance(payload, dict) else None
+    if not isinstance(owner, str) or not socketio.server.manager.is_connected(owner, "/chat"):
+        return jsonify({"error": "Connect to the robot before starting Live voice"}), 403
+    if request.method == "DELETE":
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return jsonify({"error": "A Live session ID is required"}), 400
+        live_voice.disconnect(owner, session_id)
+        return "", 204
+
+    sdp = payload.get("sdp")
+    if not isinstance(sdp, str) or not sdp.strip():
+        return jsonify({"error": "An SDP offer is required"}), 400
+    if not os.environ.get("OPENAI_API_KEY", "").strip():
+        return jsonify({"error": "Set OPENAI_API_KEY on the robot"}), 503
+    if not os.environ.get("CONSCIOUS_UI_EVENT_TOKEN"):
+        return jsonify({"error": "Start the local agent runtime or configure its UI bridge token"}), 503
+    try:
+        session = live_voice.connect(owner, sdp)
+    except (ClientError, OSError, RuntimeError, ValueError):
+        logging.exception("Could not start Live voice")
+        return jsonify({"error": "Could not start GPT-Live. Check the robot log and project model access."}), 502
+    if session is None:
+        return jsonify({"error": "Another browser is using Live voice"}), 409
+    cancel_speech(reason="Live voice took over playback")
+    return jsonify(session), 201
+
+
 @socketio.on("user_input", namespace="/chat")
 def handle_user_input(json, *_):
     """
@@ -878,11 +1010,19 @@ def handle_user_input(json, *_):
     # was saying and whatever it was still queued to say.
     cancel_speech(reason="user input")
     socketio.emit("processing_started", {"interactive": True}, namespace="/chat")
-    if ACKNOWLEDGE_USER_INPUT:
+    if ACKNOWLEDGE_USER_INPUT and (live_voice is None or not live_voice.is_active()):
         enqueue_speech(random.choice(ACKNOWLEDGMENT_PHRASES), emit_to_ui=True)
 
+    request_id = live_voice.begin_text_turn() if live_voice is not None else ""
+
     def submit() -> None:
-        accepted = dispatch_agent_event(user_input, source="user")
+        # Keep blocking HTTP off the Socket.IO handler thread.
+        if request_id:
+            accepted = dispatch_agent_event(user_input, source="user", request_id=request_id)
+            if not accepted:
+                route_agent_speech("I couldn't reach my robot brain just now.", source="user", request_id=request_id)
+        else:
+            accepted = dispatch_agent_event(user_input, source="user")
         if not accepted:
             logging.error("User event was not accepted by the Neuro SAN runtime")
         socketio.emit("processing_complete", {"interactive": True}, namespace="/chat")
@@ -911,6 +1051,10 @@ def handle_barge_in(json=None, *_):
     held mic button), so it cancels immediately.
     """
     confirmed = bool((json or {}).get("confirmed", False))
+    if live_voice is not None and live_voice.is_active():
+        if confirmed:
+            live_voice.interrupt(request.sid)
+        return
     with _speech_state_lock:
         speaking = _speech_active
 
@@ -936,6 +1080,8 @@ def handle_ambient_transcript(json, *_):
     what the robot is saying restores the volume, and anything else confirms a
     real interruption and cancels the utterance.
     """
+    if live_voice is not None and live_voice.is_active():
+        return
     transcript = str((json or {}).get("data", "")).strip()
     if not transcript:
         return
@@ -973,6 +1119,8 @@ def cleanup(from_request=False):
 
     print("Bye!")
     shutdown_event.set()
+    if live_voice is not None:
+        live_voice.stop()
     _cancel_duck_release()
     # Cut playback short so the worker is not stuck inside a long utterance
     # when we join it below.
@@ -1031,10 +1179,6 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
 
     try:
-        agent_runtime.start()
-        # Only now: the watcher must never contend with the initial launch.
-        start_agent_health_monitor()
-
         # Refresh the cert if this robot's address has moved since it was issued.
         # Idempotent, so it is a no-op on robots with a fixed address.
         regenerated, cert_reason = tls_certs.ensure_certs()
@@ -1054,6 +1198,12 @@ if __name__ == "__main__":
                 "access will fail from anything but localhost.",
                 tls_certs.cert_dir(),
             )
+
+        # The child inherits this URL. Resolve it after generating the certificate,
+        # so a first launch cannot give the child an HTTP URL for our HTTPS socket.
+        os.environ["CONSCIOUS_UI_EVENT_ENDPOINT"] = _ui_event_endpoint()
+        agent_runtime.start()
+        start_agent_health_monitor()
 
         socketio.run(
             app,

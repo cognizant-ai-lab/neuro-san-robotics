@@ -11,5 +11,17 @@
 "unigo2.hocon" = {"serve": True, "public": True}
 "conscious_agent.hocon" = {
     "serve": True,
-    "public": False
+    "public": False,
+    "periodic": {
+        "interactions": [
+            {
+                "cron_schedule": "*/15 * * * * *",
+                "second_at_beginning": true,
+                "text": "initiative: Check the current scene for a reason to greet a new visitor."
+                "metadata": {
+                    "user_id": "system"
+                }
+            }
+        ]
+    }
 }

@@ -2,6 +2,7 @@
 schedule~=1.2
 
 # Web server
+aiohttp>=3.13,<4.0
 flask>=2.3,<3.0
 flask-socketio>=5.3,<6.0
 

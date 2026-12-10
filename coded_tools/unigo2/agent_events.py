@@ -18,6 +18,8 @@ from urllib.request import urlopen
 
 
 logger = logging.getLogger(__name__)
+VOICE_REQUEST_ID = "voice_request_id"
+VOICE_REPLY_PUBLISHED = "voice_reply_published"
 _EVENT_DISPATCHER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-events")
 _AWARENESS_LOCK = threading.Lock()
 _DEFAULT_AWARENESS_MAX_AGE_SECONDS = 6 * 60 * 60
@@ -157,7 +159,9 @@ def _report_dispatch_failure(source: str, exc: Exception) -> None:
         logger.exception("Dispatch failure hook raised")
 
 
-def dispatch_agent_event(text: str, *, source: str) -> bool:
+def dispatch_agent_event(
+    text: str, *, source: str, request_id: str = "", previous_speech: str = "", camera_question: bool = False,
+) -> bool:
     """Wake the event-configured agent without waiting for its background work."""
     text = str(text).strip()
     if not text:
@@ -168,6 +172,13 @@ def dispatch_agent_event(text: str, *, source: str) -> bool:
 
     event_text = f"{source}: {text}"
     if source == "user":
+        if camera_question:
+            event_text += (
+                "\nsystem: This turn asks about the current camera view. "
+                'Call scene_awareness with check "current_scene" before answering the camera question.'
+            )
+        if previous_speech:
+            event_text += f"\nsystem: Previous robot speech (context only): {json.dumps(previous_speech)}"
         awareness = latest_navigation_awareness()
         if awareness:
             event_text += (
@@ -183,6 +194,8 @@ def dispatch_agent_event(text: str, *, source: str) -> bool:
         "user_message": {"type": "HUMAN", "text": event_text},
         "chat_filter": {"chat_filter_type": "MINIMAL"},
     }
+    if request_id:
+        payload.update({"sly_data": {VOICE_REQUEST_ID: request_id}})
     try:
         _post_json(endpoint, payload, timeout=5.0)
         return True
@@ -244,6 +257,7 @@ def publish_ui_output(
     say: str = "",
     heard: str = "",
     source: str = "",
+    request_id: str | None = None,
 ) -> bool:
     """Deliver agent-authored UI output to the local Flask presentation adapter.
 
@@ -260,13 +274,11 @@ def publish_ui_output(
 
     endpoint = os.environ.get("CONSCIOUS_UI_EVENT_ENDPOINT", "http://127.0.0.1:5001/api/agent-output")
     token = os.environ.get("CONSCIOUS_UI_EVENT_TOKEN", "")
+    payload = {"thought": thought, "say": say, "heard": heard, "source": source}
+    if isinstance(request_id, str) and request_id:
+        payload.update({VOICE_REQUEST_ID: request_id})
     try:
-        _post_json(
-            endpoint,
-            {"thought": thought, "say": say, "heard": heard, "source": source},
-            token=token,
-            timeout=10.0,
-        )
+        _post_json(endpoint, payload, token=token, timeout=10.0)
         return True
     except (OSError, URLError, ValueError) as exc:
         logger.warning("Could not publish agent output to the UI: %s", exc)

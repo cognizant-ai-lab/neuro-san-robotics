@@ -155,11 +155,28 @@ class VisionCoreCameraTests(unittest.TestCase):
         )
 
     def test_normalize_numeric_camera_source(self):
-        candidate = vision_core._normalize_camera_source("3")
+        with patch.object(vision_core.platform, "system", return_value="Linux"):
+            candidate = vision_core._normalize_camera_source("3")
 
         self.assertEqual(candidate["source"], 3)
         self.assertEqual(candidate["description"], "camera index 3")
         self.assertIsNone(candidate["backend"])
+
+    def test_macos_webcam_uses_avfoundation(self) -> None:
+        """The laptop webcam uses AVFoundation for both automatic and explicit camera indices."""
+        with (
+            patch.object(vision_core.platform, "system", return_value="Darwin"),
+            patch.object(vision_core, "_discover_realsense_color_devices", return_value=[]),
+            patch.object(vision_core, "_discover_v4l2_devices", return_value=[]),
+            patch.object(vision_core, "_unitree_camera_available", return_value=False),
+            patch.object(vision_core, "_is_jetson_platform", return_value=False),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            auto, = vision_core.get_camera_candidates(max_indices=1)
+            explicit, = vision_core.get_camera_candidates(camera_source="0")
+
+        self.assertEqual(auto, explicit)
+        self.assertEqual(auto.get("backend"), cv2.CAP_AVFOUNDATION)
 
     def test_normalize_jetson_camera_source(self):
         candidate = vision_core._normalize_camera_source("jetson:1")

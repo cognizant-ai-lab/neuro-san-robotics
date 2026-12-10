@@ -1029,6 +1029,23 @@ footer {
     box-shadow: 0 0 18px rgba(168, 85, 247, 0.55);
 }
 
+.live-voice-status {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    right: 0;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: rgba(20, 25, 45, 0.95);
+    color: #d0e8ff;
+    font-size: 0.85rem;
+    text-align: center;
+}
+
+.live-speech-msg {
+    white-space: pre-wrap;
+}
+
 .floating-mic-btn {
     padding: 16px 20px;
     font-weight: 600;
