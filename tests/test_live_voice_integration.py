@@ -63,13 +63,14 @@ class LiveVoiceRoutesTests(unittest.TestCase):
 
     def test_agent_output_routes_to_live_or_local_tts_without_duplicates(self) -> None:
         """Keep navigation and initiative announcements independent of user request IDs."""
-        self.bridge.publish.side_effect = ["live", "discarded", "fallback"]
+        self.bridge.publish.side_effect = ["live", "fallback"]
+        self.bridge.is_current_turn.return_value = False
         token = {"X-Conscious-Bridge-Token": "token"}
         with patch.object(interface_flask, "enqueue_speech") as enqueue:
             first = self.http.post("/api/agent-output", json={"say": "Hi!", "source": "initiative"}, headers=token)
             stale = self.http.post(
                 "/api/agent-output",
-                json={"say": "Old reply", "voice_request_id": "old"},
+                json={"say": "Old reply", "thought": "Old thought", "voice_request_id": "old"},
                 headers=token,
             )
             navigation = self.http.post(
@@ -79,10 +80,12 @@ class LiveVoiceRoutesTests(unittest.TestCase):
             )
         self.assertEqual([r.status_code for r in (first, stale, navigation)], [200, 200, 200])
         self.bridge.publish.assert_any_call("Hi!", "", initiative=True)
-        self.bridge.publish.assert_any_call("Old reply", "old", initiative=False)
+        self.bridge.publish.assert_any_call("I arrived.", "", initiative=False)
+        self.assertEqual(self.bridge.publish.call_count, 2)
+        self.bridge.share_thought.assert_not_called()
         enqueue.assert_called_once_with("I arrived.", emit_to_ui=True)
         entries = self.browser.get_received(namespace="/chat")
-        self.assertNotIn("update_speech", [entry.get("name") for entry in entries])
+        self.assertFalse({"update_speech", "update_thoughts"} & {entry.get("name") for entry in entries})
 
     def test_live_transcripts_and_native_thoughts_use_the_existing_channels(self) -> None:
         """Subscribers receive words heard, words spoken, and native UI callbacks."""

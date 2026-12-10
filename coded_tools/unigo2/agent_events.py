@@ -24,11 +24,9 @@ _EVENT_DISPATCHER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-
 _AWARENESS_LOCK = threading.Lock()
 _DEFAULT_AWARENESS_MAX_AGE_SECONDS = 6 * 60 * 60
 
-# Sources whose queued events may be replaced by a newer one instead of
-# queueing behind it. Room audio arrives faster than the agent can answer, so
-# working through a backlog one utterance at a time leaves the robot replying
-# to things the speaker has long since moved past.
-_COALESCED_SOURCES = frozenset({"ambient"})
+# Keep at most one pending update per background source so the agent does not
+# have to work through out-of-date camera views or ambient transcripts.
+_COALESCED_SOURCES = frozenset({"ambient", "observation"})
 _PENDING_LOCK = threading.Lock()
 _PENDING_BY_SOURCE: dict[str, str] = {}
 # Called when an event cannot be delivered. The UI layer registers this so a
@@ -225,10 +223,9 @@ def queue_agent_event(text: str, *, source: str) -> None:
     """
     Queue an agent event without blocking a real-time producer.
 
-    Ambient transcripts coalesce: while one is still waiting its turn, a newer
-    one replaces it rather than queueing behind it, so the agent always answers
-    the most recent thing it heard. Explicit sources keep strict FIFO -- a
-    typed or spoken user turn is never superseded by a later one.
+    A newer ambient transcript or camera observation replaces the pending
+    event for its source. User commands and navigation updates keep their FIFO
+    positions in this queue.
     """
     text = str(text).strip()
     if not text:
@@ -245,7 +242,7 @@ def queue_agent_event(text: str, *, source: str) -> None:
     if superseded is not None:
         # A task is already queued for this source and has not claimed its text
         # yet, so it will pick up the newer text when it runs.
-        logger.info("Superseded a queued %s event: %s", source, superseded[:60])
+        logger.info("Superseded a queued %s event", source)
         return
 
     _EVENT_DISPATCHER.submit(_dispatch_latest, source)

@@ -107,6 +107,13 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
             if event.get("type", "").endswith(".append")
         ]
 
+    async def _wait_for_dispatch(self, session: _LiveSession) -> None:
+        """Wait for a provider handoff and its separate native dispatch."""
+        if session.handoff is not None:
+            await asyncio.wait_for(session.handoff, timeout=1)
+        assert session.dispatch is not None
+        await asyncio.wait_for(session.dispatch, timeout=1)
+
     @staticmethod
     def _fragment(event_id: str, start: int, end: int, text: str) -> dict[str, Any]:
         """Construct a timestamped user transcript delta."""
@@ -152,14 +159,20 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         self.assertEqual(payload.get("transport"), {"type": "webrtc", "sdp": "offer"})
         session_config = payload.get("session", {})
         self.assertEqual(session_config.get("delegation"), {"type": "client", "acknowledgement_delay_ms": 800})
-        self.assertIn(
-            "Use a warm, feminine voice with a light Scottish accent in English.",
-            session_config.get("instructions", ""),
-        )
-        self.assertIn(
+        self.assertEqual(
+            session_config.get("instructions"),
+            "You are the voice of Risto, a robot dog. Use a warm, feminine voice with a light Scottish accent. "
+            "Only conscious_agent can check the robot's camera. Speak when addressed or when the backend "
+            "provides an announcement.\n\n"
+            "You will get updates from the Thoughts, which reflect your thoughts.\n\n"
+            "Backchannel policy: Listen quietly while people speak.\n\n"
+            "Interruption policy: Yield promptly when interrupted and listen to the new request.\n\n"
+            "Delegation policy:\n"
+            "Backend tools:\n"
+            "- conscious_agent: Your connected robot brain. It handles robot capabilities and actions, "
+            "navigation and location, the robot's camera detections, memory, and substantive questions.\n"
             "If checking with conscious_agent takes a moment, you have the option to say something "
             "and then give the answer when the result comes back.",
-            session_config.get("instructions", ""),
         )
         self.client.ws_connect.assert_awaited_once_with(
             f"{LIVE_SIDEBAND_URL}/live_123/attach",
@@ -209,8 +222,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         await self.bridge._handle_event(session, final)
         await self.bridge._handle_event(session, delegation)
         await self.bridge._handle_event(session, self._delegation("replayed", "del_1", 901))
-        assert session.dispatch is not None
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
 
         self.user_input.assert_called_once_with("Where is the kitchen?")
         self.dispatch.assert_called_once_with(
@@ -233,8 +245,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         session = await self._connect()
         await self.bridge._handle_event(session, self._fragment("question", 100, 300, "Where are you?"))
         await self.bridge._handle_event(session, self._delegation("delegate", "del_1", 400))
-        assert session.dispatch is not None
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
         first_request = session.request_id
         await self.bridge._handle_event(session, self._fragment("interruption", 700, 800, "Wait"))
         self.assertEqual(await self.bridge._publish("In the hall.", first_request), "discarded")
@@ -252,6 +263,78 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_spoken_request_takes_precedence_over_a_slow_native_dispatch(self) -> None:
+        """Let a newer camera fallback dispatch while an old native request is pending."""
+        session = await self._connect()
+        session.request_id = session.latest_request_id = "old-request"
+        session.consumed_through_ms = session.reply_input_ms = 500
+        old_dispatch = asyncio.create_task(asyncio.Event().wait())
+        session.dispatch = old_dispatch
+        with (
+            patch("apps.conscious_assistant.live_voice_bridge.HEARD_SETTLE_SECONDS", 0),
+            patch("apps.conscious_assistant.live_voice_bridge.HANDOFF_GRACE_SECONDS", 0),
+        ):
+            new_question = "What can you see?"
+            await self.bridge._handle_event(session, self._fragment("new-turn", 750, 1300, new_question))
+            await asyncio.wait_for(session.settle, timeout=1)
+        await self._wait_for_dispatch(session)
+        self.assertTrue(old_dispatch.cancelled())
+        self.dispatch.assert_called_once_with(
+            new_question, source="user", request_id=session.request_id, previous_speech="", camera_question=True,
+        )
+        self.assertEqual(await self.bridge._publish("Stale response", "old-request"), "discarded")
+        self.speaker.interrupt.assert_called_once_with()
+
+    async def test_old_delegation_cannot_cancel_the_newest_handoff(self) -> None:
+        """Associate late provider events with media timestamps before replacing a request."""
+        session = await self._connect()
+        await self.bridge._handle_event(session, self._fragment("older", 100, 400, "Where are you?"))
+        await self.bridge._handle_event(session, self._fragment("newer", 2500, 2800, "Who do you see?"))
+        await self.bridge._handle_event(session, self._delegation("new-handoff", "new", 2900))
+        await self.bridge._handle_event(session, self._delegation("old-handoff", "old", 600))
+        await self._wait_for_dispatch(session)
+        self.dispatch.assert_called_once_with(
+            "Who do you see?", source="user", request_id=session.request_id, previous_speech="", camera_question=True,
+        )
+        self.assertEqual(session.delegation_id, "new")
+
+    async def test_manual_interrupt_discards_unclaimed_input_and_late_handoffs(self) -> None:
+        """A request whose transcript is still settling cannot resurface after a mic interruption."""
+        session = await self._connect()
+        await self.bridge._handle_event(session, self._fragment("first", 100, 500, "What can you see?"))
+        settled = session.settle
+        await self.bridge._interrupt("browser")
+        await asyncio.gather(settled, return_exceptions=True)
+        await self.bridge._handle_event(session, self._fragment("replay", 100, 500, "What can you see?"))
+        await self.bridge._handle_event(session, self._delegation("late-delegate", "old", 600))
+        self.assertIsNone(session.handoff)
+        self.dispatch.assert_not_called()
+
+    async def test_spoken_interruption_flushes_and_rejects_old_audio_until_quiet(self) -> None:
+        """Speaking over a reply stops local playback, including packets delivered after the cutoff."""
+        session = await self._connect()
+        old, new = b"\x01\x00", b"\x02\x00"
+        await self.bridge._handle_event(session, self._audio(old, 200))
+        await self.bridge._handle_event(session, self._fragment("user", 250, 650, "New question"))
+        self.speaker.interrupt.assert_called_once_with()
+        await self.bridge._handle_event(session, self._audio(old, 400))
+        await self.bridge._handle_event(session, self._audio(b"\x00\x00", 600))
+        await self.bridge._handle_event(session, self._audio(old, 400))
+        await self.bridge._handle_event(session, self._audio(new, 800))
+        self.assertEqual(
+            [args.args for args in self.speaker.enqueue.call_args_list], [(old, 200, 400), (new, 800, 1000)],
+        )
+
+    @staticmethod
+    def _audio(pcm: bytes, start: int) -> dict[str, Any]:
+        """Make one timestamped reflected audio frame for an interruption test."""
+        return {
+            "type": "session.output_audio.delta",
+            "delta": b64encode(pcm).decode("ascii"),
+            "start_ms": start,
+            "end_ms": start + 200,
+        }
+
     async def test_explicit_multilingual_handoff_recovers_missing_delegation_once(self) -> None:
         """A request naming the brain works without a provider delegation event."""
         session = await self._connect()
@@ -262,7 +345,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         ):
             await self.bridge._handle_event(session, self._fragment("question", 100, 500, text))
             await asyncio.wait_for(session.settle, timeout=1)
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
         await self.bridge._handle_event(session, self._delegation("late", "late_del", 2100))
 
         self.heard.assert_called_once_with(text)
@@ -283,7 +366,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         ):
             await self.bridge._handle_event(session, self._fragment("question", 100, 500, text))
             await asyncio.wait_for(session.settle, timeout=1)
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
         await self.bridge._handle_event(session, self._fragment("punctuation", 505, 510, "?"))
 
         self.user_input.assert_called_once_with(text)
@@ -314,7 +397,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         ):
             await self.bridge._handle_event(session, self._fragment("question", 100, 500, text))
             await asyncio.wait_for(session.settle, timeout=1)
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
         request_id = session.request_id
         for event_id, start, end, fragment in (
             ("tail-1", 900, 1050, ", is"),
@@ -337,7 +420,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         text = "Do you recognize me?"
         await self.bridge._handle_event(session, self._fragment("question", 100, 500, text))
         await self.bridge._handle_event(session, self._delegation("handoff", "face_delegate", 600))
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
 
         self.dispatch.assert_called_once_with(
             text, source="user", request_id=session.request_id, previous_speech="", camera_question=True,
@@ -363,6 +446,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         """Keep authored thoughts available to Live without queuing speech or another tool call."""
         session = await self._connect()
         session.request_id = "active-turn"
+        session.latest_request_id = "active-turn"
         session.delegation_id = "delegation"
         session.last_say = "Hello."
         text = "به‌روزرسانی دوربین " * 30 + "camera update"
@@ -370,7 +454,8 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         second_time = datetime(2026, 11, 15, 15, 0, 6, tzinfo=UTC)
         await asyncio.gather(
             self.bridge._share_thought(text, "active-turn", first_time),
-            self.bridge._share_thought("Navigation finished.", "older-turn", second_time),
+            self.bridge._share_thought("Stale scene assessment.", "older-turn", second_time),
+            self.bridge._share_thought("Navigation finished.", "", second_time),
         )
 
         current_turn = self._appended()[:-1]
@@ -432,8 +517,7 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         self._receive(self._fragment("question", 100, 300, "Check the camera"))
         self._receive(self._delegation("delegate", "del_1", 400))
         await asyncio.wait_for(received.wait(), timeout=1)
-        assert session.dispatch is not None
-        await asyncio.wait_for(session.dispatch, timeout=1)
+        await self._wait_for_dispatch(session)
 
         self.user_input.assert_called_once_with("Check the camera")
         self.assertEqual(

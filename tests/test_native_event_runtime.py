@@ -4,6 +4,7 @@ import tempfile
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import MagicMock
+from unittest.mock import call
 from unittest.mock import patch
 
 from neuro_san.internals.run_context.langchain.core.langchain_openai_function_tool import LangChainOpenAIFunctionTool
@@ -239,6 +240,39 @@ class NativeEventRuntimeTests(unittest.TestCase):
             agent_events.dispatch_agent_event,
             "waypoint reached",
             source="navigation",
+        )
+
+    def test_background_events_keep_only_the_latest_pending_update_per_source(self) -> None:
+        """Coalesce camera and ambient slots independently and preserve explicit events."""
+        with (
+            patch.object(agent_events, "_PENDING_BY_SOURCE", {}),
+            patch.object(agent_events._EVENT_DISPATCHER, "submit") as submit,
+            patch.object(agent_events, "dispatch_agent_event") as dispatch,
+        ):
+            agent_events.queue_agent_event("Earlier view", source="observation")
+            agent_events.queue_agent_event("Earlier transcript", source="ambient")
+            agent_events.queue_agent_event("First question", source="user")
+            agent_events.queue_agent_event("First waypoint", source="navigation")
+            agent_events.queue_agent_event("Latest view", source="observation")
+            agent_events.queue_agent_event("Latest transcript", source="ambient")
+            agent_events.queue_agent_event("Second question", source="user")
+            agent_events.queue_agent_event("Second waypoint", source="navigation")
+
+            self.assertEqual(submit.call_count, 6)
+            for worker_call in submit.call_args_list:
+                function, *args = worker_call.args
+                function(*args, **worker_call.kwargs)
+
+        self.assertEqual(
+            dispatch.call_args_list,
+            [
+                call("Latest view", source="observation"),
+                call("Latest transcript", source="ambient"),
+                call("First question", source="user"),
+                call("First waypoint", source="navigation"),
+                call("Second question", source="user"),
+                call("Second waypoint", source="navigation"),
+            ],
         )
 
     def test_event_bridge_consumes_the_full_native_acknowledgement(self):

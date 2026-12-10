@@ -355,6 +355,8 @@ def receive_agent_output():
         or not isinstance(request_id, str)
     ):
         return jsonify({"error": "thought, say, heard, and request ID must be strings"}), 400
+    if request_id and live_voice is not None and not live_voice.is_current_turn(request_id):
+        return jsonify({"ok": True})
 
     if heard.strip():
         if live_voice is not None and live_voice.is_active() and not request_id:
@@ -1018,6 +1020,8 @@ def handle_user_input(json, *_):
     def submit() -> None:
         # Keep blocking HTTP off the Socket.IO handler thread.
         if request_id:
+            if not live_voice.is_current_turn(request_id):
+                return
             accepted = dispatch_agent_event(user_input, source="user", request_id=request_id)
             if not accepted:
                 route_agent_speech("I couldn't reach my robot brain just now.", source="user", request_id=request_id)

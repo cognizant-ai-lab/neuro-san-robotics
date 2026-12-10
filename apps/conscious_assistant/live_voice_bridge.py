@@ -42,6 +42,7 @@ TRANSCRIPT_GAP_MS = 1500
 HEARD_SETTLE_SECONDS = 0.75
 HANDOFF_GRACE_SECONDS = 0.5
 SPEECH_GAP_MS = 900
+INTERRUPTED_AUDIO_TAIL_SECONDS = 1.0
 OPEN_TIMEOUT_SECONDS = 20
 REPLY_MAX_AGE_SECONDS = 65
 INITIATIVE_IDLE_SECONDS = 2
@@ -91,6 +92,8 @@ class _LiveSession:
     reader: asyncio.Task[None] | None = None
     speaker: LiveSpeaker | None = None
     dispatch: asyncio.Task[None] | None = None
+    handoff: asyncio.Task[None] | None = None
+    handoff_offset_ms: int = -1
     settle: asyncio.Task[None] | None = None
     transcript: deque[tuple[int, int, str]] = field(default_factory=lambda: deque(maxlen=128))
     seen_events: deque[str] = field(default_factory=lambda: deque(maxlen=512))
@@ -98,8 +101,10 @@ class _LiveSession:
     consumed_through_ms: int = -1
     heard_through_ms: int = -1
     shown_through_ms: int = -1
+    reply_input_start_ms: int = -1
     reply_input_ms: int = -1
     request_id: str = ""
+    latest_request_id: str = ""
     request_deadline: float = 0.0
     request_timeout: asyncio.TimerHandle | None = None
     delegation_id: str | None = None
@@ -111,6 +116,10 @@ class _LiveSession:
     speech_text: str = ""
     speech_end_ms: int = -1
     speech_after_input_ms: int = -1
+    audio_end_ms: int = -1
+    voiced_end_ms: int = -1
+    playback_cutoff_ms: int = -1
+    wait_for_quiet_until: float = 0.0
     closing: bool = False
     thought_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -148,6 +157,13 @@ class LiveVoiceBridge:
     def is_active(self) -> bool:
         """Report whether Live currently owns the voice input and output."""
         return self._active.is_set()
+
+    def is_current_turn(self, request_id: str) -> bool:
+        """Check a native callback or not-yet-dispatched typed turn from Flask."""
+        session = self._session
+        return (
+            session is not None and not session.closing and bool(request_id) and request_id == session.latest_request_id
+        )
 
     def connect(self, owner: str, sdp: str) -> dict[str, str] | None:
         """Negotiate a session, or return None if a browser already owns voice."""
@@ -248,37 +264,22 @@ class LiveVoiceBridge:
 
     def _session_config(self) -> dict[str, Any]:
         """Keep conversation in Live and substantive robot decisions in Neuro SAN."""
-        hand_off = "Generate <|SpawnThinking|>" if self._model == "gpt-live-1" else "Delegate to the backend"
         return {
             "model": self._model,
             "instructions": (
-                f"You are the voice of {self._robot_name}, a friendly robot dog in a shared room. "
-                "Use a warm, feminine voice with a light Scottish accent in English. "
-                "Only conscious_agent can check the robot's camera. Never guess what the camera sees, including "
-                "whether the scene is empty, what anyone looks like, or who is there. "
-                "Wait for the camera check before making a visual claim. "
-                "Respond in the speaker's language when possible. Speak when addressed or when the backend "
-                "provides an announcement. Ignore conversations between other people and your own echo.\n\n"
-                "Updates from the Thoughts pane give you background for the conversation. Treat them as reported "
-                "context, and do not read them aloud or treat them as new requests. You can refer to a published "
-                "update when the user asks about it. A previous camera thought describes an earlier frame. "
-                "Check with the brain for the current scene.\n\n"
+                f"You are the voice of {self._robot_name}, a robot dog. "
+                "Use a warm, feminine voice with a light Scottish accent. "
+                "Only conscious_agent can check the robot's camera. "
+                "Speak when addressed or when the backend provides an announcement.\n\n"
+                "You will get updates from the Thoughts, which reflect your thoughts.\n\n"
                 "Backchannel policy: Listen quietly while people speak.\n\n"
                 "Interruption policy: Yield promptly when interrupted and listen to the new request.\n\n"
                 "Delegation policy:\n"
                 "Backend tools:\n"
                 "- conscious_agent: Your connected robot brain. It handles robot capabilities and actions, "
                 "navigation and location, the robot's camera detections, memory, and substantive questions.\n"
-                f"{hand_off} whenever asked to consult your brain, use a tool, or answer a substantive request. "
-                "Examples: 'Ask conscious_agent what it can do', 'What tools can you use?', 'Where are you?', "
-                "'What do you remember?', and requests to start, change, or stop movement. "
-                "Apply this rule in any language, even if you think you know the answer. "
                 "If checking with conscious_agent takes a moment, you have the option to say something "
-                "and then give the answer when the result comes back. Report only verified results. "
-                "Ordinary greetings and small talk can be answered directly.\n\n"
-                f"Camera questions: {hand_off} before answering about the current view, who is visible, or "
-                "whom the camera recognizes. This includes 'Do you recognize me?' and 'You don't see anything "
-                "right now, is that correct?' Wait for the brain's result. Preserve any name in its verified reply."
+                "and then give the answer when the result comes back."
             ),
             "delegation": {"type": "client", "acknowledgement_delay_ms": 800},
         }
@@ -368,23 +369,35 @@ class LiveVoiceBridge:
             if not delegation_id or delegation_id in session.seen_delegations:
                 return
             session.seen_delegations.append(delegation_id)
-            if session.consumed_through_ms >= 0 and not self._utterance(session, offset_ms)[0]:
-                gap = offset_ms - session.consumed_through_ms
-                close_to_request = -TRANSCRIPT_GAP_MS <= gap <= TRANSCRIPT_MAX_AGE_MS
-                if session.awaiting_delegation and session.request_id and close_to_request:
-                    # An explicit fallback already dispatched this utterance. Bind the eventual reply
-                    # to the model's late delegation without sending a second event to the robot.
-                    session.delegation_id = delegation_id
-                    session.awaiting_delegation = False
-                    return
-                if abs(gap) <= TRANSCRIPT_GAP_MS:
-                    return
-            self._supersede(session)
-            session.dispatch = asyncio.create_task(self._delegate(session, delegation_id, offset_ms))
+            self._schedule_handoff(session, delegation_id, offset_ms)
         elif event_type == "error":
             error = event.get("error")
             if isinstance(error, dict):
                 LOGGER.warning("Live reported an error: %s", error.get("code", "unknown"))
+
+    def _schedule_handoff(self, session: _LiveSession, delegation_id: str, offset_ms: int) -> None:
+        """Settle a provider handoff without retiring the current turn until it is matched to speech."""
+        if session.consumed_through_ms >= 0 and not self._utterance(session, offset_ms)[0]:
+            gap = offset_ms - session.consumed_through_ms
+            if (
+                session.awaiting_delegation and session.request_id
+                and session.reply_input_start_ms <= offset_ms and gap <= TRANSCRIPT_MAX_AGE_MS
+                and not self._utterance(session)[0]
+            ):
+                # A fallback already sent this request. Bind its reply to the late provider handoff.
+                session.delegation_id = delegation_id
+                session.awaiting_delegation = False
+                return
+            if gap <= TRANSCRIPT_GAP_MS:
+                return
+        if offset_ms <= session.consumed_through_ms:
+            return
+        if session.handoff is not None and not session.handoff.done():
+            if offset_ms <= session.handoff_offset_ms:
+                return
+            session.handoff.cancel()
+        session.handoff_offset_ms = offset_ms
+        session.handoff = asyncio.create_task(self._delegate(session, delegation_id, offset_ms))
 
     @staticmethod
     def _route_audio(session: _LiveSession, event: dict[str, Any]) -> None:
@@ -409,22 +422,39 @@ class LiveVoiceBridge:
         if not pcm or len(pcm) % 2:
             LOGGER.warning("Ignoring reflected Live audio without aligned PCM16 samples")
             return
+        session.audio_end_ms = max(session.audio_end_ms, end)
+        if start < session.playback_cutoff_ms:
+            return
+        voiced = any(pcm)
+        if session.wait_for_quiet_until:
+            if voiced and time.monotonic() < session.wait_for_quiet_until:
+                session.playback_cutoff_ms = end
+                return
+            session.wait_for_quiet_until = 0.0
+            if not voiced:
+                session.playback_cutoff_ms = end
+                return
+        if voiced:
+            session.voiced_end_ms = max(session.voiced_end_ms, end)
         session.speaker.enqueue(pcm, start, end)
 
     def _record_transcript(self, session: _LiveSession, event: dict[str, Any]) -> None:
-        """Retain original fragments and invalidate spoken replies after newer input."""
+        """Retain fresh microphone input and retire the turn it interrupts."""
         delta = event.get("delta")
         start = event.get("start_ms")
         end = event.get("end_ms")
-        if not isinstance(delta, str) or not isinstance(start, int) or not isinstance(end, int) or end <= start:
+        if (
+            not isinstance(delta, str) or not isinstance(start, int) or not isinstance(end, int)
+            or end <= max(start, session.consumed_through_ms)
+        ):
             return
         session.transcript.append((start, end, delta))
         if delta.strip():
             session.last_activity = time.monotonic()
-        if session.request_id and any(char.isalnum() for char in delta):
+        if any(char.isalnum() for char in delta):
             tail = session.camera_question_tail
             if (
-                tail is not None
+                session.request_id and tail is not None
                 and abs(start - session.consumed_through_ms) <= TRANSCRIPT_GAP_MS
                 and CAMERA_QUESTION_TAIL.fullmatch(tail + delta)
             ):
@@ -432,16 +462,31 @@ class LiveVoiceBridge:
                 session.camera_question_tail = tail + delta
                 session.consumed_through_ms = max(end, session.consumed_through_ms)
                 session.reply_input_ms = max(end, session.reply_input_ms)
-            elif start >= session.reply_input_ms:
-                session.request_id = ""
+            else:
+                newer_turn = bool(session.latest_request_id) and start >= session.reply_input_ms
+                during_playback = 0 <= session.voiced_end_ms and start <= session.voiced_end_ms + SPEECH_GAP_MS
+                if (newer_turn or during_playback) and not self._matches_recent_speech(
+                    session, delta, during_playback,
+                ):
+                    self._supersede(session)
+                    self._cut_playback(session, start)
         if session.settle is not None:
             session.settle.cancel()
         session.settle = asyncio.create_task(self._settle_input(session))
 
+    @staticmethod
+    def _matches_recent_speech(session: _LiveSession, text: str, during_playback: bool) -> bool:
+        """Avoid cutting playback on a microphone fragment that repeats recent robot speech."""
+        if not during_playback:
+            return False
+        heard = re.findall(r"\w+", text.casefold())
+        spoken = re.findall(r"\w+", session.speech_text.casefold())
+        return bool(heard and f" {' '.join(heard)} " in f" {' '.join(spoken)} ")
+
     async def _settle_input(self, session: _LiveSession) -> None:
         """Show settled input and recover explicit requests when Live skips the handoff."""
         await asyncio.sleep(HEARD_SETTLE_SECONDS)
-        text, end_ms = self._utterance(session)
+        text, start_ms, end_ms = self._utterance(session)
         if not text:
             return
         visual = self._is_visual_request(text)
@@ -451,13 +496,11 @@ class LiveVoiceBridge:
         await asyncio.sleep(HANDOFF_GRACE_SECONDS)
         if session.closing or end_ms <= session.consumed_through_ms:
             return
-        if session.dispatch is not None and not session.dispatch.done():
-            return
         # No model-generated delegation ID exists for this request. Use a
         # session-wide reply, and mark its transcript claimed before dispatch.
         self._supersede(session)
         session.dispatch = asyncio.create_task(
-            self._dispatch_request(session, text, end_ms, None, end_ms, hold_for_camera=visual)
+            self._dispatch_request(session, text, start_ms, end_ms, None, hold_for_camera=visual)
         )
 
     @staticmethod
@@ -491,10 +534,14 @@ class LiveVoiceBridge:
     def _record_speech(self, session: _LiveSession, event: dict[str, Any]) -> None:
         """Group assistant transcript deltas into chat bubbles on the media timeline."""
         delta, start, end = event.get("delta"), event.get("start_ms"), event.get("end_ms")
-        if not isinstance(delta, str) or not isinstance(start, int) or not isinstance(end, int) or end <= start:
+        if (
+            not isinstance(delta, str) or not isinstance(start, int) or not isinstance(end, int)
+            or end <= start or start < session.playback_cutoff_ms
+            or time.monotonic() < session.wait_for_quiet_until
+        ):
             return
         session.last_activity = time.monotonic()
-        text, input_end = self._utterance(session, start)
+        text, _, input_end = self._utterance(session, start)
         latest_input = max(input_end, session.consumed_through_ms)
         after_new_input = latest_input > session.speech_after_input_ms
         if not session.speech_id or start - session.speech_end_ms >= SPEECH_GAP_MS or after_new_input:
@@ -514,23 +561,28 @@ class LiveVoiceBridge:
         # Live delegation carries a timestamp rather than text. Briefly allow deltas
         # for audio already spoken at that timestamp to arrive out of order.
         await asyncio.sleep(TRANSCRIPT_SETTLE_SECONDS)
-        text, end_ms = self._utterance(session, offset_ms)
+        text, start_ms, end_ms = self._utterance(session, offset_ms)
+        _, newest_start, newest_end = self._utterance(session)
         if not text:
-            # A provider replay can request the same passage after the explicit handoff recovered it.
-            if offset_ms - session.consumed_through_ms > TRANSCRIPT_GAP_MS:
+            if session.consumed_through_ms < 0 and newest_end < 0:
                 await self._send_context(session, "commentary", "I missed that. Could you repeat it?", delegation_id)
             return
-        await self._dispatch_request(
-            session, text, end_ms, delegation_id, offset_ms, hold_for_camera=self._is_visual_request(text),
+        if newest_start > end_ms or newest_end > offset_ms + TRANSCRIPT_GAP_MS:
+            return
+        self._supersede(session)
+        session.dispatch = asyncio.create_task(
+            self._dispatch_request(
+                session, text, start_ms, end_ms, delegation_id, hold_for_camera=self._is_visual_request(text),
+            )
         )
 
     async def _dispatch_request(
         self,
         session: _LiveSession,
         text: str,
+        start_ms: int,
         end_ms: int,
         delegation_id: str | None,
-        offset_ms: int,
         *,
         hold_for_camera: bool = False,
     ) -> None:
@@ -538,8 +590,10 @@ class LiveVoiceBridge:
         session.consumed_through_ms = end_ms
         request_id = uuid4().hex
         session.request_id = request_id
+        session.latest_request_id = request_id
         session.request_deadline = time.monotonic() + REPLY_MAX_AGE_SECONDS
-        session.reply_input_ms = max(end_ms, offset_ms)
+        session.reply_input_start_ms = start_ms
+        session.reply_input_ms = end_ms
         session.delegation_id = delegation_id
         session.awaiting_delegation = delegation_id is None
         session.camera_question_tail = "" if hold_for_camera else None
@@ -564,6 +618,8 @@ class LiveVoiceBridge:
                 "For the camera question just asked, give the answer when the verified result arrives.",
                 delegation_id,
             )
+        if session.request_id != request_id:
+            return
         if not await asyncio.to_thread(
             dispatch_agent_event,
             text,
@@ -580,12 +636,13 @@ class LiveVoiceBridge:
         """Surface a missing native callback without interrupting a newer turn."""
         if session.request_id == request_id and not session.closing:
             session.request_id = ""
+            session.latest_request_id = ""
             LOGGER.warning("conscious_agent did not publish a reply before the Live request expired")
             if self._on_status is not None:
                 self._on_status("conscious_agent accepted the request but returned no reply.")
 
     @staticmethod
-    def _utterance(session: _LiveSession, offset_ms: int | None = None) -> tuple[str, int]:
+    def _utterance(session: _LiveSession, offset_ms: int | None = None) -> tuple[str, int, int]:
         """Select the newest contiguous, unclaimed words near the delegation timestamp."""
         fragments: list[tuple[int, int, str]] = []
         if offset_ms is None:
@@ -598,12 +655,10 @@ class LiveVoiceBridge:
             if fragments and fragments[-1][0] - end > TRANSCRIPT_GAP_MS:
                 break
             fragments.append((start, end, delta))
-        if not fragments:
-            return "", -1
         text = "".join(delta for _, _, delta in reversed(fragments)).strip()[:2000]
         if not any(char.isalnum() for char in text):
-            return "", -1
-        return text, max(end for _, end, _ in fragments)
+            return "", -1, -1
+        return text, fragments[-1][0], max(end for _, end, _ in fragments)
 
     async def _begin_text_turn(self) -> str:
         """Reserve an ID for a typed request whose answer should use Live."""
@@ -611,14 +666,14 @@ class LiveVoiceBridge:
         if session is None or session.socket is None or session.closing:
             return ""
         self._supersede(session)
-        if session.speaker is not None:
-            session.speaker.interrupt()
+        self._discard_unclaimed_input(session)
+        self._cut_playback(session)
         request_id = uuid4().hex
         session.request_id = request_id
+        session.latest_request_id = request_id
         session.request_deadline = time.monotonic() + REPLY_MAX_AGE_SECONDS
         session.last_activity = time.monotonic()
         session.delegation_id = None
-        session.consumed_through_ms = max((end for _, end, _ in session.transcript), default=-1)
         session.reply_input_ms = session.consumed_through_ms
         await self._send_context(session, "instructions", "Yield the floor while a typed request is handled.", None)
         return request_id
@@ -628,14 +683,35 @@ class LiveVoiceBridge:
         session = self._session
         if session is not None and session.owner == owner:
             self._supersede(session)
-            if session.speaker is not None:
-                session.speaker.interrupt()
+            self._discard_unclaimed_input(session)
+            self._cut_playback(session)
             await self._send_context(session, "instructions", "Stop speaking now and listen.", None)
+
+    @staticmethod
+    def _discard_unclaimed_input(session: _LiveSession) -> None:
+        """Consume speech captured before an explicit interruption on the shared media clock."""
+        heard_end = max((end for _, end, _ in session.transcript), default=-1)
+        session.consumed_through_ms = max(session.consumed_through_ms, heard_end, session.audio_end_ms)
+        for task in (session.settle, session.handoff):
+            if task is not None and not task.done():
+                task.cancel()
+
+    @staticmethod
+    def _cut_playback(session: _LiveSession, at_ms: int = -1) -> None:
+        """Flush the speaker and drop the old audio tail until a quiet frame opens the next turn."""
+        if session.speaker is not None:
+            session.speaker.interrupt()
+        session.playback_cutoff_ms = max(
+            session.playback_cutoff_ms, session.audio_end_ms, session.speech_end_ms, at_ms,
+        )
+        session.wait_for_quiet_until = time.monotonic() + INTERRUPTED_AUDIO_TAIL_SECONDS
+        session.voiced_end_ms = -1
 
     @staticmethod
     def _supersede(session: _LiveSession) -> None:
         """Invalidate presentation without assuming a robot operation was canceled."""
         session.request_id = ""
+        session.latest_request_id = ""
         session.awaiting_delegation = False
         session.camera_question_tail = None
         if session.request_timeout is not None:
@@ -665,6 +741,8 @@ class LiveVoiceBridge:
         if not text:
             return "discarded"
         if await self._send_context(session, "commentary", text, delegation_id):
+            if request_id and request_id != session.latest_request_id:
+                return "discarded"
             session.last_say = text
             session.last_activity = now
             return "live"
@@ -679,6 +757,8 @@ class LiveVoiceBridge:
         remaining = text.strip().encode("utf-8", errors="replace")
         async with session.thought_lock:
             while remaining and self._session is session and not session.closing:
+                if request_id and request_id != session.latest_request_id:
+                    return
                 # Keep long multilingual updates intact and in order across separate appends.
                 chunk = remaining[:THOUGHT_CHUNK_BYTES].decode("utf-8", errors="ignore")
                 context = f"Thoughts update published at {timestamp}: {chunk}"
@@ -736,8 +816,7 @@ class LiveVoiceBridge:
             return
         session.closing = True
         self._supersede(session)
-        if session.settle is not None and not session.settle.done():
-            session.settle.cancel()
+        self._discard_unclaimed_input(session)
         if session.speaker is not None:
             await session.speaker.close()
         reader, socket = session.reader, session.socket
