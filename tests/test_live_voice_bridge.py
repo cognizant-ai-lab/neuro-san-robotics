@@ -310,19 +310,61 @@ class LiveVoiceBridgeTests(IsolatedAsyncioTestCase):
         self.assertIsNone(session.handoff)
         self.dispatch.assert_not_called()
 
+    async def test_last_word_of_a_question_does_not_interrupt_early_reply_audio(self) -> None:
+        """Play the entire reply when Live begins answering before the last word arrives."""
+        session = await self._connect()
+        pcm = b"\x01\x00"
+        await self.bridge._handle_event(session, self._fragment("question", 13400, 13800, "What color is a ripe"))
+        await self.bridge._handle_event(session, self._audio(pcm, 14000))
+        await self.bridge._handle_event(session, self._fragment("last-word", 14200, 14400, " banana"))
+        await self.bridge._handle_event(session, self._audio(pcm, 14200))
+        await self.bridge._handle_event(session, self._fragment("question-mark", 14400, 14600, "?"))
+        await self.bridge._handle_event(session, self._audio(pcm, 14400))
+
+        self.speaker.interrupt.assert_not_called()
+        self.assertEqual(
+            [call.args for call in self.speaker.enqueue.call_args_list],
+            [(pcm, 14000, 14200), (pcm, 14200, 14400), (pcm, 14400, 14600)],
+        )
+
+    async def test_late_word_does_not_supersede_an_active_native_request(self) -> None:
+        """Keep its request ID if the last fragment of the same question arrives after delegation."""
+        session = await self._connect()
+        await self.bridge._handle_event(session, self._fragment("question", 100, 500, "Where are you"))
+        await self.bridge._handle_event(session, self._delegation("delegate", "nav", 550))
+        await self._wait_for_dispatch(session)
+        request_id = session.request_id
+
+        await self.bridge._handle_event(session, self._fragment("tail", 1900, 2100, " right now?"))
+
+        self.speaker.interrupt.assert_not_called()
+        self.assertEqual(await self.bridge._publish("I'm at the charger.", request_id), "live")
+
+    async def test_late_transcript_captured_before_playback_cannot_interrupt_it(self) -> None:
+        """Use the beginning of voiced PCM when an earlier fragment is delivered late."""
+        session = await self._connect()
+        pcm = b"\x01\x00"
+        await self.bridge._handle_event(session, self._audio(pcm, 3000))
+        await self.bridge._handle_event(session, self._fragment("prior-input", 2200, 2400, "Previous question?"))
+        await self.bridge._handle_event(session, self._audio(pcm, 3200))
+
+        self.speaker.interrupt.assert_not_called()
+        self.assertEqual(self.speaker.enqueue.call_count, 2)
+
     async def test_spoken_interruption_flushes_and_rejects_old_audio_until_quiet(self) -> None:
         """Speaking over a reply stops local playback, including packets delivered after the cutoff."""
         session = await self._connect()
         old, new = b"\x01\x00", b"\x02\x00"
-        await self.bridge._handle_event(session, self._audio(old, 200))
-        await self.bridge._handle_event(session, self._fragment("user", 250, 650, "New question"))
+        await self.bridge._handle_event(session, self._fragment("first-question", 100, 500, "Tell me a story"))
+        await self.bridge._handle_event(session, self._audio(old, 2400))
+        await self.bridge._handle_event(session, self._fragment("user", 2450, 2850, "What can you see?"))
         self.speaker.interrupt.assert_called_once_with()
-        await self.bridge._handle_event(session, self._audio(old, 400))
-        await self.bridge._handle_event(session, self._audio(b"\x00\x00", 600))
-        await self.bridge._handle_event(session, self._audio(old, 400))
-        await self.bridge._handle_event(session, self._audio(new, 800))
+        await self.bridge._handle_event(session, self._audio(old, 2600))
+        await self.bridge._handle_event(session, self._audio(b"\x00\x00", 2800))
+        await self.bridge._handle_event(session, self._audio(old, 2600))
+        await self.bridge._handle_event(session, self._audio(new, 3000))
         self.assertEqual(
-            [args.args for args in self.speaker.enqueue.call_args_list], [(old, 200, 400), (new, 800, 1000)],
+            [args.args for args in self.speaker.enqueue.call_args_list], [(old, 2400, 2600), (new, 3000, 3200)],
         )
 
     @staticmethod

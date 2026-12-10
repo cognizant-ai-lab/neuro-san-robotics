@@ -98,6 +98,8 @@ class _LiveSession:
     transcript: deque[tuple[int, int, str]] = field(default_factory=lambda: deque(maxlen=128))
     seen_events: deque[str] = field(default_factory=lambda: deque(maxlen=512))
     seen_delegations: deque[str] = field(default_factory=lambda: deque(maxlen=128))
+    microphone_end_ms: int = -1
+    microphone_sentence_ended: bool = False
     consumed_through_ms: int = -1
     heard_through_ms: int = -1
     shown_through_ms: int = -1
@@ -117,6 +119,7 @@ class _LiveSession:
     speech_end_ms: int = -1
     speech_after_input_ms: int = -1
     audio_end_ms: int = -1
+    voiced_start_ms: int = -1
     voiced_end_ms: int = -1
     playback_cutoff_ms: int = -1
     wait_for_quiet_until: float = 0.0
@@ -435,6 +438,8 @@ class LiveVoiceBridge:
                 session.playback_cutoff_ms = end
                 return
         if voiced:
+            if session.voiced_end_ms < 0 or start - session.voiced_end_ms >= SPEECH_GAP_MS:
+                session.voiced_start_ms = start
             session.voiced_end_ms = max(session.voiced_end_ms, end)
         session.speaker.enqueue(pcm, start, end)
 
@@ -449,12 +454,17 @@ class LiveVoiceBridge:
         ):
             return
         session.transcript.append((start, end, delta))
-        if delta.strip():
+        text = delta.strip()
+        if text:
             session.last_activity = time.monotonic()
-        if any(char.isalnum() for char in delta):
+        has_words = any(char.isalnum() for char in text)
+        ends_sentence = text.endswith((".", "?", "!", "؟"))
+        during_playback = 0 <= session.voiced_start_ms <= start <= session.voiced_end_ms + SPEECH_GAP_MS
+        if (has_words or ends_sentence) and not self._matches_recent_speech(session, text, during_playback):
+            starts_new_utterance = self._record_microphone_timing(session, start, end, ends_sentence)
             tail = session.camera_question_tail
             if (
-                session.request_id and tail is not None
+                has_words and session.request_id and tail is not None
                 and abs(start - session.consumed_through_ms) <= TRANSCRIPT_GAP_MS
                 and CAMERA_QUESTION_TAIL.fullmatch(tail + delta)
             ):
@@ -462,17 +472,29 @@ class LiveVoiceBridge:
                 session.camera_question_tail = tail + delta
                 session.consumed_through_ms = max(end, session.consumed_through_ms)
                 session.reply_input_ms = max(end, session.reply_input_ms)
-            else:
+            elif has_words and starts_new_utterance:
                 newer_turn = bool(session.latest_request_id) and start >= session.reply_input_ms
-                during_playback = 0 <= session.voiced_end_ms and start <= session.voiced_end_ms + SPEECH_GAP_MS
-                if (newer_turn or during_playback) and not self._matches_recent_speech(
-                    session, delta, during_playback,
-                ):
+                if newer_turn or during_playback:
                     self._supersede(session)
                     self._cut_playback(session, start)
         if session.settle is not None:
             session.settle.cancel()
         session.settle = asyncio.create_task(self._settle_input(session))
+
+    @staticmethod
+    def _record_microphone_timing(session: _LiveSession, start: int, end: int, ends_sentence: bool) -> bool:
+        """Keep adjacent microphone fragments together, even if the speaker has already started."""
+        previous_end = session.microphone_end_ms
+        gap = start - previous_end
+        # Use the same gap as the transcript assembler: a delayed word can appear
+        # after playback starts even though it belongs to the question being answered.
+        starts_new_utterance = (
+            previous_end < 0 or gap > TRANSCRIPT_GAP_MS or (gap > 0 and session.microphone_sentence_ended)
+        )
+        if end > previous_end:
+            session.microphone_end_ms = end
+            session.microphone_sentence_ended = ends_sentence
+        return starts_new_utterance
 
     @staticmethod
     def _matches_recent_speech(session: _LiveSession, text: str, during_playback: bool) -> bool:
@@ -692,6 +714,8 @@ class LiveVoiceBridge:
         """Consume speech captured before an explicit interruption on the shared media clock."""
         heard_end = max((end for _, end, _ in session.transcript), default=-1)
         session.consumed_through_ms = max(session.consumed_through_ms, heard_end, session.audio_end_ms)
+        session.microphone_end_ms = -1
+        session.microphone_sentence_ended = False
         for task in (session.settle, session.handoff):
             if task is not None and not task.done():
                 task.cancel()
@@ -705,6 +729,7 @@ class LiveVoiceBridge:
             session.playback_cutoff_ms, session.audio_end_ms, session.speech_end_ms, at_ms,
         )
         session.wait_for_quiet_until = time.monotonic() + INTERRUPTED_AUDIO_TAIL_SECONDS
+        session.voiced_start_ms = -1
         session.voiced_end_ms = -1
 
     @staticmethod
